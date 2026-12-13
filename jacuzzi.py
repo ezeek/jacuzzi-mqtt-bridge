@@ -48,6 +48,11 @@ except:
 from enum import Enum
 
 
+# The spa sends several messages a second, so this much silence means that
+# the connection is dead
+SILENCE_TIMEOUT_S = 10
+CONNECT_TIMEOUT_S = 10
+
 class ConnectionStates(Enum):
     """ enum types for Wifi connection states. """
     Disconnected = 0
@@ -212,6 +217,7 @@ class JacuzziSpaWifi(BalboaSpaWifi):
         self.checkCounter = 0
         self.CAprior_status = None
 
+        self.last_rx = 0        # When the last message arrived
         self.prev_chksums = {}
         self.config_loaded = True   # Done with configuration
 
@@ -1598,6 +1604,8 @@ DATE: 05/18/23 TIME:2:40PM, WS: 103, WT 102, Pump 1: OFF, Pump 2 OFF, LED: OFF, 
         and add debug logging.
         """
         msg = await super().read_one_message()
+        if msg is not None:
+            self.last_rx = time.time()
         if (msg is not None and 
             self.connection_state is not ConnectionStates.Connected
         ):
@@ -1738,7 +1746,6 @@ DATE: 05/18/23 TIME:2:40PM, WS: 103, WT 102, Pump 1: OFF, Pump 2 OFF, LED: OFF, 
         with other asynchronous coroutines.
         """
 
-        timeout = 90 # Seconds
         while True:
             # self.connect() will set self.connected to True when
             # asyncio.open_connection() succeeds.
@@ -1748,29 +1755,27 @@ DATE: 05/18/23 TIME:2:40PM, WS: 103, WT 102, Pump 1: OFF, Pump 2 OFF, LED: OFF, 
 
             if not self.connected:
                 self.log.info("Connecting...")
-                await self.connect()
+                try:
+                    await asyncio.wait_for(self.connect(), CONNECT_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    self.log.info("Connection attempt timed out")
                 self.connection_state = ConnectionStates.Connecting
+                self.last_rx = time.time()
 
                 # if connect() succeeded then send a primary filter request
                 if self.connected:
                     await self.send_filter1_cycle_req()
 
-            else:
-                # We are connected. New updates typically come in every
-                # second or so. So if we haven't received one recently,
-                # send the spa a message to see if it will respond.
-
-                if time.time() > self.lastupd + timeout:
-                    self.connection_state = ConnectionStates.Disconnected
-                    self.log.info("Requesting module ID.")
-                    await self.send_mod_ident_req()
-
-                    self.lastupd = time.time()
-
-                    # Wait a bit before checking again. The spa seems to need
-                    # more time to recover from a module_ident_req() command.
-                    # await asyncio.sleep(10)
-                    continue
+            elif time.time() > self.last_rx + SILENCE_TIMEOUT_S:
+                # The Prolink module can drop us without closing the socket.
+                # Aborting also wakes up a read that is waiting on it.
+                # (self.lastupd is no use here: it only moves when a status
+                # message changes, which can be a minute apart.)
+                self.log.info("No messages from the spa, reconnecting")
+                self.connection_state = ConnectionStates.Disconnected
+                self.connected = False
+                self.writer.transport.abort()
+                continue
 
             # Wait a bit before checking again.
             await asyncio.sleep(1)
@@ -1787,7 +1792,7 @@ DATE: 05/18/23 TIME:2:40PM, WS: 103, WT 102, Pump 1: OFF, Pump 2 OFF, LED: OFF, 
         while True:
             if not self.connected:
                 # sleep and hope the checker fixes us
-                await asyncio.sleep(5)
+                await asyncio.sleep(0.5)
                 continue
             data = await self.read_one_message()
             if data is None:
