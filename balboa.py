@@ -807,7 +807,7 @@ class BalboaSpaWifi:
         try:
             data = await self.reader.readexactly(rlen)
         except Exception as e:
-            self.log.errpr("Spa read failed: {0}".format(str(e)))
+            self.log.error("Spa read failed: {0}".format(str(e)))
             return None
 
         full_data = header + data

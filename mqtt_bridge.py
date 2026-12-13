@@ -36,6 +36,12 @@ READFAIL_RESTART_ENABLE = os.getenv('READFAIL_RESTART_ENABLE', '1') == '1'
 READFAIL_RESTART_COUNT = int(os.getenv('READFAIL_RESTART_COUNT', '2'))
 READFAIL_WINDOW_S = int(os.getenv('READFAIL_WINDOW_S', '4'))
 
+# Stale data handling, both measured from the last message actually received
+# from the tub (spa.lastupd is not usable: pyjacuzzi bumps it on every poll).
+OFFLINE_AFTER_S = int(os.getenv('OFFLINE_AFTER_S', '60'))        # mark entities unavailable
+NO_DATA_TIMEOUT_S = int(os.getenv('NO_DATA_TIMEOUT_S', '180'))   # exit so Docker restarts us
+AVAILABILITY_TOPIC = f"{MQTT_BASE_TOPIC}/availability"
+
 # Optional debug/tap ports (plain text + JSON)
 ENABLE_TAP_8889 = os.getenv('ENABLE_TAP_8889', '0') == '1'
 ENABLE_RXONLY_8890 = os.getenv('ENABLE_RXONLY_8890', '0') == '1'
@@ -162,6 +168,7 @@ class PureJacuzziMQTTBridge:
         self.restart_count = None  # Will be loaded from retained MQTT message
         self.restart_count_loaded = False  # Track if we've loaded the persisted value
         self.last_message_time = 0  # Track last time we received a message
+        self.available = None  # Last availability published (None = not yet)
         
         # Optional tap servers
         self.tap_all = TapServer(TAP_PORT_8889, "tap8889 RX+TX") if ENABLE_TAP_8889 else None
@@ -274,6 +281,9 @@ class PureJacuzziMQTTBridge:
         if MQTT_USERNAME and MQTT_PASSWORD:
             self.mqtt.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
         
+        # Broker marks the tub unavailable if this process dies
+        self.mqtt.will_set(AVAILABILITY_TOPIC, "offline", retain=True)
+        
         self.mqtt.on_connect = self.on_connect
         self.mqtt.on_message = self.on_message
         
@@ -299,6 +309,7 @@ class PureJacuzziMQTTBridge:
             logger.info(f"Subscribed to {MQTT_BASE_TOPIC}/restart_count to load persisted value")
             
             self.send_discovery()
+            self.available = None  # Republish: the broker may have sent our will
         else:
             logger.error(f"MQTT connection failed: {code}")
     
@@ -502,6 +513,9 @@ class PureJacuzziMQTTBridge:
             "name": "Jacuzzi Hot Tub",
             "manufacturer": "Jacuzzi"
         }
+        # Added to every entity that shows or controls the tub. The diagnostics
+        # (last_seen, restart_count) stay readable while the tub is offline.
+        avail = {"availability_topic": AVAILABILITY_TOPIC}
         
         # Temperature sensor
         self.mqtt.publish(
@@ -512,7 +526,8 @@ class PureJacuzziMQTTBridge:
                 "unit_of_measurement": "°F",
                 "device_class": "temperature",
                 "unique_id": "jacuzzi_temp",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -528,7 +543,8 @@ class PureJacuzziMQTTBridge:
                 "max": 104,
                 "unit_of_measurement": "°F",
                 "unique_id": "jacuzzi_target",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -550,7 +566,8 @@ class PureJacuzziMQTTBridge:
                 "min_temp": 50,
                 "max_temp": 104,
                 "temperature_unit": "F",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -565,7 +582,8 @@ class PureJacuzziMQTTBridge:
                 "payload_on": "ON",
                 "payload_off": "OFF",
                 "unique_id": "jacuzzi_pump1",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -580,7 +598,8 @@ class PureJacuzziMQTTBridge:
                 "payload_on": "ON",
                 "payload_off": "OFF",
                 "unique_id": "jacuzzi_pump2",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -594,7 +613,8 @@ class PureJacuzziMQTTBridge:
                 "payload_press": "ON",
                 "unique_id": "jacuzzi_filter_boost",
                 "icon": "mdi:pump",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -608,7 +628,8 @@ class PureJacuzziMQTTBridge:
                 "command_topic": f"{MQTT_BASE_TOPIC}/light_mode/set",
                 "options": ["Off", "Blue", "Green", "Orange", "Red", "Violet", "Aqua", "Blend"],
                 "unique_id": "jacuzzi_light",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -623,7 +644,8 @@ class PureJacuzziMQTTBridge:
                 "min": 0,
                 "max": 100,
                 "unique_id": "jacuzzi_brightness",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -638,7 +660,8 @@ class PureJacuzziMQTTBridge:
                 "options": ["Eco", "Auto", "Day"],
                 "icon": "mdi:heat-wave",
                 "unique_id": "jacuzzi_heatmode",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -651,7 +674,8 @@ class PureJacuzziMQTTBridge:
                 "state_topic": f"{MQTT_BASE_TOPIC}/heat_state",
                 "icon": "mdi:radiator",
                 "unique_id": "jacuzzi_heatstate",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -667,7 +691,8 @@ class PureJacuzziMQTTBridge:
                 "device_class": "heat",
                 "unique_id": "jacuzzi_heater",
                 "icon": "mdi:fire",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -683,7 +708,8 @@ class PureJacuzziMQTTBridge:
                 "device_class": "running",
                 "unique_id": "jacuzzi_circ_pump",
                 "icon": "mdi:pump",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -699,7 +725,8 @@ class PureJacuzziMQTTBridge:
                 "device_class": "running",
                 "unique_id": "jacuzzi_uv",
                 "icon": "mdi:lightbulb-cfl",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -712,7 +739,8 @@ class PureJacuzziMQTTBridge:
                 "state_topic": f"{MQTT_BASE_TOPIC}/spa_time",
                 "unique_id": "jacuzzi_spa_time",
                 "icon": "mdi:clock-outline",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -725,7 +753,8 @@ class PureJacuzziMQTTBridge:
                 "state_topic": f"{MQTT_BASE_TOPIC}/spa_date",
                 "unique_id": "jacuzzi_spa_date",
                 "icon": "mdi:calendar",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -740,7 +769,8 @@ class PureJacuzziMQTTBridge:
                 "unique_id": "jacuzzi_set_time",
                 "icon": "mdi:clock-edit-outline",
                 "pattern": "^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -755,7 +785,8 @@ class PureJacuzziMQTTBridge:
                 "unique_id": "jacuzzi_set_date",
                 "icon": "mdi:calendar-edit",
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -773,7 +804,8 @@ class PureJacuzziMQTTBridge:
                 "mode": "box",
                 "unique_id": "jacuzzi_filter1_start",
                 "icon": "mdi:clock-start",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -791,7 +823,8 @@ class PureJacuzziMQTTBridge:
                 "mode": "box",
                 "unique_id": "jacuzzi_filter1_duration",
                 "icon": "mdi:timer-outline",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -809,7 +842,8 @@ class PureJacuzziMQTTBridge:
                 "mode": "box",
                 "unique_id": "jacuzzi_filter1_freq",
                 "icon": "mdi:repeat",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -824,7 +858,8 @@ class PureJacuzziMQTTBridge:
                 "options": ["Off", "Auto", "Manual"],
                 "unique_id": "jacuzzi_filter2_mode",
                 "icon": "mdi:filter-variant",
-                "device": device
+                "device": device,
+                **avail
             }),
             retain=True
         )
@@ -881,6 +916,10 @@ class PureJacuzziMQTTBridge:
         """Publish current spa state - reading attributes like terminal UI does"""
         if not self.spa:
             logger.debug("No spa object")
+            return
+        
+        # Nothing received yet: the spa object only holds placeholder zeros
+        if self.last_message_time == 0:
             return
         
         try:
@@ -1066,6 +1105,14 @@ class PureJacuzziMQTTBridge:
         except Exception:
             return False
     
+    def update_availability(self, data_age):
+        """Publish online/offline when it changes, based on age of the last tub message"""
+        online = self.last_message_time > 0 and data_age <= OFFLINE_AFTER_S
+        if online != self.available:
+            self.available = online
+            self.mqtt.publish(AVAILABILITY_TOPIC, "online" if online else "offline", retain=True)
+            logger.warning(f"Tub data {'online' if online else 'offline'}")
+    
     async def monitor_changes(self):
         """
         Monitor spa.lastupd for changes - EXACTLY like terminal UI does.
@@ -1073,14 +1120,14 @@ class PureJacuzziMQTTBridge:
         
         Also publish periodically to show current state even if not changing.
         
-        AUTO-RECONNECT: If ProLink stops responding (no updates for 60s), restart connection.
+        AUTO-RECONNECT: If no message arrives from the ProLink for NO_DATA_TIMEOUT_S, restart.
         """
         logger.info("Starting state monitor (10 Hz) with auto-reconnect")
         
         last_lastupd = 0
         last_periodic_publish = 0
         check_count = 0
-        last_successful_update = time.time()
+        started = time.time()
         
         while self.running:
             try:
@@ -1092,27 +1139,26 @@ class PureJacuzziMQTTBridge:
                 
                 # Check if spa has new data (lastupd changed)
                 if self.spa and self.spa.lastupd > 0:
-                    # Reset timer whenever lastupd > 0 (meaning we've received messages)
-                    # This prevents false timeouts when messages arrive but lastupd doesn't change
                     if self.spa.lastupd != last_lastupd:
                         logger.info(f"Spa updated: {self.spa.lastupd}")
                         self.publish_state()
                         last_lastupd = self.spa.lastupd
-                    last_successful_update = time.time()  # Reset timer on any valid lastupd
                 
                 # Check if running flag was cleared (by read fail handler or timeout)
                 if not self.running:
                     logger.error("Restart triggered - shutting down monitor")
                     return True  # Signal restart needed
                 
-                # Fallback timeout check (only if read-fail monitoring is disabled or as backup)
-                # Increased to 30s to avoid false positives during normal restarts
-                time_since_update = time.time() - last_successful_update
-                if time_since_update > 30 and self.spa and self.spa.connected and last_lastupd > 0:
-                    logger.error(f"ProLink not responding for {time_since_update:.0f}s (fallback timeout) - triggering reconnect")
+                # Watchdog: catches every way the tub data can stop, including a
+                # crashed listener or a connection that stays open but silent
+                data_age = time.time() - (self.last_message_time or started)
+                self.update_availability(data_age)
+                if data_age > NO_DATA_TIMEOUT_S:
+                    logger.error(f"No data from ProLink for {data_age:.0f}s - triggering restart")
                     if self.restart_count is None:
                         self.restart_count = 0
                     self.restart_count += 1
+                    self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", self.restart_count, retain=True)
                     self.running = False
                     return True
                 
