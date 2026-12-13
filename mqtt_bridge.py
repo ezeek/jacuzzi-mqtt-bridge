@@ -57,6 +57,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Primary filter cycles per day the tub accepts (per the Jacuzzi manual)
+FILTER1_FREQUENCIES = (1, 2, 3, 4, 8)
+
+# Secondary filter cycle modes, named as in the ProLink app
+FILTER2_MODES = {0: "Holiday", 1: "Light", 2: "Heavy"}
+
 
 class TapServer:
     """
@@ -236,6 +242,35 @@ class PureJacuzziMQTTBridge:
             # Restore whatever the spa last reported.
             self.spa.pump_status[pump_num] = original
     
+    async def _set_filter1(self, command, value):
+        """Change one primary filter setting. The tub takes all three at once, so
+        the other two must be known first or they would be sent as zeros."""
+        if command == "filter1_frequency" and value not in FILTER1_FREQUENCIES:
+            logger.error(f"Ignoring filter1_frequency {value}: must be one of {FILTER1_FREQUENCIES}")
+            return
+        
+        # Frequency is never 0 once the tub has reported its settings
+        if not self.spa.filter1Freq:
+            await self.spa.send_filter1_cycle_req()
+            for _ in range(50):
+                if self.spa.filter1Freq:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                logger.error(f"Ignoring {command}: the tub has not reported its filter settings")
+                return
+        
+        start_hour, duration, freq = (self.spa.filter1StartHour,
+                                      self.spa.filter1DurationHours, self.spa.filter1Freq)
+        if command == "filter1_start_hour":
+            start_hour = value
+        elif command == "filter1_duration_hours":
+            duration = value
+        else:
+            freq = value
+        logger.info(f"Setting filter1 cycle: start={start_hour}, duration={duration}, freq={freq}")
+        await self.spa.change_filter1_cycle(start_hour, duration, freq)
+    
     def on_read_fail(self):
         """Called when a 'Spa read failed' error occurs"""
         if not READFAIL_RESTART_ENABLE:
@@ -407,10 +442,6 @@ class PureJacuzziMQTTBridge:
                     mode = mode_map[payload]
                     if mode == 0:
                         await self.spa.change_brightness(0)
-                    elif mode == 0x80:
-                        await self.spa.change_brightness(0)
-                        await asyncio.sleep(0.5)
-                        await self.spa.change_brightness(100)
                     else:
                         await self.spa.change_light(mode)
             
@@ -428,33 +459,12 @@ class PureJacuzziMQTTBridge:
                 logger.info(f"Setting spa date to: {payload}")
                 await self.spa.set_date(time.strptime(payload.strip(), "%Y-%m-%d"))
             
-            elif command == "filter1_start_hour":
-                # Filter 1 settings - need to send all 3 values together
-                start_hour = int(payload)
-                duration = self.spa.filter1DurationHours if hasattr(self.spa, 'filter1DurationHours') else 8
-                freq = self.spa.filter1Freq if hasattr(self.spa, 'filter1Freq') else 2
-                logger.info(f"Setting filter1 cycle: start={start_hour}, duration={duration}, freq={freq}")
-                await self.spa.change_filter1_cycle(start_hour, duration, freq)
-            
-            elif command == "filter1_duration_hours":
-                start_hour = self.spa.filter1StartHour if hasattr(self.spa, 'filter1StartHour') else 0
-                duration = int(payload)
-                freq = self.spa.filter1Freq if hasattr(self.spa, 'filter1Freq') else 2
-                logger.info(f"Setting filter1 cycle: start={start_hour}, duration={duration}, freq={freq}")
-                await self.spa.change_filter1_cycle(start_hour, duration, freq)
-            
-            elif command == "filter1_frequency":
-                start_hour = self.spa.filter1StartHour if hasattr(self.spa, 'filter1StartHour') else 0
-                duration = self.spa.filter1DurationHours if hasattr(self.spa, 'filter1DurationHours') else 8
-                freq = int(payload)
-                logger.info(f"Setting filter1 cycle: start={start_hour}, duration={duration}, freq={freq}")
-                await self.spa.change_filter1_cycle(start_hour, duration, freq)
+            elif command in ("filter1_start_hour", "filter1_duration_hours", "filter1_frequency"):
+                await self._set_filter1(command, int(payload))
             
             elif command == "filter2_mode":
-                # Filter 2: Off=0, Auto=1, Manual=2
-                mode_map = {"Off": 0, "Auto": 1, "Manual": 2}
-                if payload in mode_map:
-                    mode = mode_map[payload]
+                if payload in FILTER2_MODES.values():
+                    mode = next(k for k, v in FILTER2_MODES.items() if v == payload)
                     logger.info(f"Setting filter2 mode: {payload} ({mode})")
                     await self.spa.change_filter2_cycle(mode)
                 else:
@@ -479,7 +489,7 @@ class PureJacuzziMQTTBridge:
                 await self.spa.send_message(self.spa.channel, 0xBF, 0x1A, mode)
 
             elif command == "climate_mode":
-                # Climate entity mode command (heat/off)
+                # Climate entity mode command (heat is the only mode)
                 # For a hot tub, we always stay in "heat" mode
                 # Just acknowledge the command by publishing back
                 logger.info(f"Climate mode command: {payload} (hot tub always heating)")
@@ -556,7 +566,7 @@ class PureJacuzziMQTTBridge:
             json.dumps({
                 "name": "Jacuzzi",
                 "unique_id": "jacuzzi_climate",
-                "modes": ["heat", "off"],
+                "modes": ["heat"],  # the tub has no off command
                 "mode_state_topic": f"{MQTT_BASE_TOPIC}/climate_mode",
                 "mode_command_topic": f"{MQTT_BASE_TOPIC}/climate_mode/set",
                 "action_topic": f"{MQTT_BASE_TOPIC}/climate_action",
@@ -856,7 +866,7 @@ class PureJacuzziMQTTBridge:
                 "name": "Jacuzzi Cycle 2 Mode",
                 "state_topic": f"{MQTT_BASE_TOPIC}/filter2_mode",
                 "command_topic": f"{MQTT_BASE_TOPIC}/filter2_mode/set",
-                "options": ["Off", "Auto", "Manual"],
+                "options": list(FILTER2_MODES.values()),
                 "unique_id": "jacuzzi_filter2_mode",
                 "icon": "mdi:filter-variant",
                 "device": device,
@@ -1034,8 +1044,7 @@ class PureJacuzziMQTTBridge:
             
             # Filter Cycle 2 mode
             if hasattr(self.spa, 'filter2Mode'):
-                filter2_names = {0: "Off", 1: "Auto", 2: "Manual"}
-                filter2_text = filter2_names.get(self.spa.filter2Mode, "Off")
+                filter2_text = FILTER2_MODES.get(self.spa.filter2Mode, FILTER2_MODES[0])
                 logger.info(f"Publishing filter2_mode: {filter2_text} (value={self.spa.filter2Mode})")
                 self.mqtt.publish(f"{MQTT_BASE_TOPIC}/filter2_mode", filter2_text)
             
