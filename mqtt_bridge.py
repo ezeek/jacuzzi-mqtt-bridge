@@ -318,8 +318,8 @@ class PureJacuzziMQTTBridge:
         self.mqtt.publish(f"{MQTT_BASE_TOPIC}/{topic}", value)
     
     async def _set_blend(self):
-        """The tub only accepts blend while the light is off, and then stays dark
-        until it gets a brightness."""
+        """The tub has no blend command: raising the brightness from 0 starts blend
+        (see jacuzziui.py in github.com/dhmsjs/pyjacuzzi)."""
         if self.spa.get_lightMode() == 0x80 and self.spa.get_lightBrightness() > 0:
             return
         level = self.spa.get_lightBrightness() or DEFAULT_BRIGHTNESS
@@ -331,8 +331,6 @@ class PureJacuzziMQTTBridge:
                 if self.spa.get_lightBrightness() == 0:
                     break
                 await asyncio.sleep(0.1)
-        await self.spa.change_light(0x80)
-        await asyncio.sleep(1)
         await self.spa.change_brightness(level)
     
     def _count_restart(self):
