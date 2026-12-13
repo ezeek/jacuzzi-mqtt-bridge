@@ -60,6 +60,9 @@ logger = logging.getLogger(__name__)
 # Primary filter cycles per day the tub accepts (per the Jacuzzi manual)
 FILTER1_FREQUENCIES = (1, 2, 3, 4, 8)
 
+# Brightness the tub itself uses when a color is picked while the light is off
+DEFAULT_BRIGHTNESS = 60
+
 # Secondary filter cycle modes, named as in the ProLink app
 FILTER2_MODES = {0: "Holiday", 1: "Light", 2: "Heavy"}
 
@@ -173,6 +176,8 @@ class PureJacuzziMQTTBridge:
         self.read_fail_times = []  # List of timestamps when read fails occurred
         self.restart_count = None  # Will be loaded from retained MQTT message
         self.restart_count_loaded = False  # Track if we've loaded the persisted value
+        self.command_lock = asyncio.Lock()  # One tub command at a time
+        self.pending = {}  # topic -> (commanded value, time to trust the tub again)
         self.last_message_time = 0  # Track last time we received a message
         self.available = None  # Last availability published (None = not yet)
         
@@ -197,8 +202,7 @@ class PureJacuzziMQTTBridge:
 
         Fix:
         - Normalize the *current* status into the valid range before calling
-          change_pump(). We do this by temporarily overriding pump_status[pump]
-          just for the duration of the call.
+          change_pump(), by overwriting pump_status[pump].
         """
 
         # Guard rails.
@@ -233,14 +237,12 @@ class PureJacuzziMQTTBridge:
             logger.info(f"Pump {pump_num} already at state {desired_state} (normalized from {cur_state})")
             return
 
-        # Temporarily override so change_pump() computes the correct number of presses.
-        original = self.spa.pump_status[pump_num]
+        # Override so change_pump() computes the correct number of presses. Do not
+        # put the old value back afterwards: the tub reports the new state while
+        # change_pump() is still waiting, and pyjacuzzi skips repeated messages, so
+        # the old value would stick until something else in the status changes.
         self.spa.pump_status[pump_num] = normalized_cur
-        try:
-            await self.spa.change_pump(pump_num, desired_state)
-        finally:
-            # Restore whatever the spa last reported.
-            self.spa.pump_status[pump_num] = original
+        await self.spa.change_pump(pump_num, desired_state)
     
     async def _set_filter1(self, command, value):
         """Change one primary filter setting. The tub takes all three at once, so
@@ -299,6 +301,40 @@ class PureJacuzziMQTTBridge:
             self._count_restart()
             self.running = False
         
+    def _expect(self, topic, value, hold_s=5):
+        """Show a commanded value right away, and hold back any other status for
+        hold_s while the tub catches up"""
+        self.pending[topic] = (value, time.time() + hold_s)
+        self.mqtt.publish(f"{MQTT_BASE_TOPIC}/{topic}", value)
+    
+    def _publish_tub_value(self, topic, value):
+        """Publish a value the tub reported, unless a command is still taking effect"""
+        if topic in self.pending:
+            expected, deadline = self.pending[topic]
+            if time.time() >= deadline:
+                del self.pending[topic]
+            elif value != expected:
+                return
+        self.mqtt.publish(f"{MQTT_BASE_TOPIC}/{topic}", value)
+    
+    async def _set_blend(self):
+        """The tub only accepts blend while the light is off, and then stays dark
+        until it gets a brightness."""
+        if self.spa.get_lightMode() == 0x80 and self.spa.get_lightBrightness() > 0:
+            return
+        level = self.spa.get_lightBrightness() or DEFAULT_BRIGHTNESS
+        self._expect("light_mode", "Blend", hold_s=10)
+        self._expect("light_brightness", str(level), hold_s=10)
+        if self.spa.get_lightBrightness() > 0:
+            await self.spa.change_brightness(0)
+            for _ in range(30):  # the tub reports its light about once a second
+                if self.spa.get_lightBrightness() == 0:
+                    break
+                await asyncio.sleep(0.1)
+        await self.spa.change_light(0x80)
+        await asyncio.sleep(1)
+        await self.spa.change_brightness(level)
+    
     def _count_restart(self):
         """Count an automatic restart and save it on the broker before we exit"""
         self.restart_count = (self.restart_count or 0) + 1
@@ -393,6 +429,11 @@ class PureJacuzziMQTTBridge:
     
 
     async def send_command(self, command, payload):
+        """Run one command at a time, so each starts from the result of the last"""
+        async with self.command_lock:
+            await self._send_command(command, payload)
+    
+    async def _send_command(self, command, payload):
         """Send command to spa - using pyjacuzzi's methods"""
         # Not a tub command, so it works while the tub is offline too
         if command == "restart_count_reset":
@@ -427,7 +468,7 @@ class PureJacuzziMQTTBridge:
                     
                     # Publish optimistic state immediately to prevent UI flip-flop
                     state_text = "ON" if state == 1 else "OFF"
-                    self.mqtt.publish(f"{MQTT_BASE_TOPIC}/pump_1", state_text)
+                    self._expect("pump_1", state_text)
                     
                     await self._set_2state_pump(1, state)
                 else:
@@ -441,7 +482,7 @@ class PureJacuzziMQTTBridge:
                     
                     # Publish optimistic state immediately to prevent UI flip-flop
                     state_text = "ON" if state == 1 else "OFF"
-                    self.mqtt.publish(f"{MQTT_BASE_TOPIC}/pump_2", state_text)
+                    self._expect("pump_2", state_text)
                     
                     await self._set_2state_pump(2, state)
                 else:
@@ -452,13 +493,25 @@ class PureJacuzziMQTTBridge:
                            "Red": 6, "Violet": 7, "Aqua": 9, "Blend": 0x80}
                 if payload in mode_map:
                     mode = mode_map[payload]
-                    if mode == 0:
+                    if mode == 0x80:
+                        await self._set_blend()
+                    elif mode == 0:
+                        self._expect("light_mode", "Off")
+                        self._expect("light_brightness", "0")
                         await self.spa.change_brightness(0)
                     else:
+                        self._expect("light_mode", payload)
+                        self.pending.pop("light_brightness", None)  # the tub picks it
                         await self.spa.change_light(mode)
             
             elif command == "light_brightness":
-                await self.spa.change_brightness(int(payload))
+                level = int(payload)
+                self._expect("light_brightness", str(level))
+                if level == 0:
+                    self._expect("light_mode", "Off")
+                elif self.pending.get("light_mode", ("",))[0] == "Off":
+                    del self.pending["light_mode"]  # this turns the light back on
+                await self.spa.change_brightness(level)
             
             elif command == "set_time":
                 # Format: HH:MM
@@ -971,13 +1024,13 @@ class PureJacuzziMQTTBridge:
             pump1 = self.spa.get_pump(1, False)  # False = return number not text
             pump1_text = "ON" if pump1 > 0 else "OFF"  # State 1 or 2 = ON
             logger.info(f"Publishing pump_1: {pump1_text}")
-            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/pump_1", pump1_text)
+            self._publish_tub_value("pump_1", pump1_text)
             
             # Pump 2
             pump2 = self.spa.get_pump(2, False)
             pump2_text = "ON" if pump2 > 0 else "OFF"
             logger.info(f"Publishing pump_2: {pump2_text}")
-            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/pump_2", pump2_text)
+            self._publish_tub_value("pump_2", pump2_text)
             
             # Light mode - using get_lightMode() like terminal UI
             light_mode_val = self.spa.get_lightMode()
@@ -985,12 +1038,12 @@ class PureJacuzziMQTTBridge:
                          6: "Red", 7: "Violet", 9: "Aqua", 0x80: "Blend"}
             light_mode = mode_names.get(light_mode_val, "Off")
             logger.info(f"Publishing light_mode: {light_mode}")
-            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/light_mode", light_mode)
+            self._publish_tub_value("light_mode", light_mode)
             
             # Light brightness - using get_lightBrightness() like terminal UI
             brightness = self.spa.get_lightBrightness()
             logger.info(f"Publishing light_brightness: {brightness}")
-            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/light_brightness", str(brightness))
+            self._publish_tub_value("light_brightness", str(brightness))
             
             # Heat mode - show text labels (Auto/Eco/Day)
             heatmode = self.spa.get_heatmode(False)  # 0=Auto, 1=Eco, 2=Day
@@ -1141,6 +1194,7 @@ class PureJacuzziMQTTBridge:
         logger.info("Starting state monitor (10 Hz) with auto-reconnect")
         
         last_lastupd = 0
+        last_light = None
         last_periodic_publish = 0
         check_count = 0
         started = time.time()
@@ -1155,10 +1209,15 @@ class PureJacuzziMQTTBridge:
                 
                 # Check if spa has new data (lastupd changed)
                 if self.spa and self.spa.lastupd > 0:
-                    if self.spa.lastupd != last_lastupd:
+                    # Light messages do not touch lastupd, so compare them separately.
+                    # Once a command's hold time is over, publish what the tub really says.
+                    light = (self.spa.get_lightMode(), self.spa.get_lightBrightness())
+                    expired = any(time.time() >= d for _, d in self.pending.values())
+                    if self.spa.lastupd != last_lastupd or light != last_light or expired:
                         logger.info(f"Spa updated: {self.spa.lastupd}")
                         self.publish_state()
                         last_lastupd = self.spa.lastupd
+                        last_light = light
                 
                 # Check if running flag was cleared (by read fail handler or timeout)
                 if not self.running:
