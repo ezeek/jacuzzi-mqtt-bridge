@@ -420,12 +420,13 @@ class PureJacuzziMQTTBridge:
             elif command == "set_time":
                 # Format: HH:MM
                 logger.info(f"Setting spa time to: {payload}")
-                await self.spa.set_time(payload)
+                # pyjacuzzi silently ignores anything but a struct_time
+                await self.spa.set_time(time.strptime(payload.strip(), "%H:%M"))
             
             elif command == "set_date":
                 # Format: YYYY-MM-DD
                 logger.info(f"Setting spa date to: {payload}")
-                await self.spa.set_date(payload)
+                await self.spa.set_date(time.strptime(payload.strip(), "%Y-%m-%d"))
             
             elif command == "filter1_start_hour":
                 # Filter 1 settings - need to send all 3 values together
