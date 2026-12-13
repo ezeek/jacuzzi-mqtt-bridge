@@ -1179,6 +1179,18 @@ class PureJacuzziMQTTBridge:
             self.available = online
             self.mqtt.publish(AVAILABILITY_TOPIC, "online" if online else "offline", retain=True)
             logger.warning(f"Tub data {'online' if online else 'offline'}")
+
+    def publish_offline(self):
+        """Mark the tub unavailable before a clean exit.
+
+        The broker only sends our will when the connection is lost. A normal
+        disconnect discards it, and Home Assistant keeps the last readings.
+        """
+        try:
+            self.available = False
+            self.mqtt.publish(AVAILABILITY_TOPIC, "offline", qos=1, retain=True).wait_for_publish(2)
+        except Exception as e:
+            logger.error(f"Could not publish offline: {e}")
     
     async def monitor_changes(self):
         """
@@ -1407,7 +1419,11 @@ class PureJacuzziMQTTBridge:
         finally:
             self.running = False
             logger.info("Cleaning up...")
-            
+
+            # First, so it is sent even if Docker cuts the cleanup short
+            if self.mqtt:
+                self.publish_offline()
+
             # Disconnect from spa
             if self.spa:
                 try:
