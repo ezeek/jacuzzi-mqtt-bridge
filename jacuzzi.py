@@ -111,7 +111,9 @@ class JacuzziSpaWifi(BalboaSpaWifi):
         #
         # TODO: implement some sort of configuration methods for Jacuzzi spas.
             
-        self.pump_array = [0, 2, 1, 0, 0, 0]    # Jet pumps 1 and 2 only
+        # Jet pumps 1 and 2 only, both single speed (max state 1 = on/off).
+        # Use 2 here for a two speed pump (off/low/high).
+        self.pump_array = [0, 1, 1, 0, 0, 0]
         self.nr_of_pumps = 2
         self.circ_pump = 1
         self.tempscale = self.TSCALE_F
