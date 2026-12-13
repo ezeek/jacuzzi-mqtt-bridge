@@ -296,11 +296,15 @@ class PureJacuzziMQTTBridge:
         # Check if we've hit the threshold
         if fail_count >= READFAIL_RESTART_COUNT:
             logger.error(f"🔴 THRESHOLD REACHED: {fail_count} read fails in {READFAIL_WINDOW_S}s - triggering restart")
-            if self.restart_count is None:
-                self.restart_count = 0
-            self.restart_count += 1
+            self._count_restart()
             self.running = False
         
+    def _count_restart(self):
+        """Count an automatic restart and save it on the broker before we exit"""
+        self.restart_count = (self.restart_count or 0) + 1
+        if self.restart_count_loaded:
+            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", self.restart_count, retain=True)
+    
     def setup_mqtt(self):
         """Setup MQTT connection"""
         logger.info(f"Connecting to MQTT: {MQTT_BROKER}:{MQTT_PORT}")
@@ -390,6 +394,14 @@ class PureJacuzziMQTTBridge:
 
     async def send_command(self, command, payload):
         """Send command to spa - using pyjacuzzi's methods"""
+        # Not a tub command, so it works while the tub is offline too
+        if command == "restart_count_reset":
+            logger.info("Resetting restart_count to 0")
+            self.restart_count = 0
+            self.restart_count_loaded = True
+            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", 0, retain=True)
+            return
+        
         if not self.spa or not self.spa.connected:
             logger.warning(f"Spa not connected, ignoring {command}")
             return
@@ -503,12 +515,6 @@ class PureJacuzziMQTTBridge:
                 raw_cmd = bytes.fromhex("7e060abf170da37e")
                 self.spa.writer.write(raw_cmd)
                 await self.spa.writer.drain()
-            
-            elif command == "restart_count_reset":
-                # Reset the restart counter
-                logger.info("Resetting restart_count to 0")
-                self.restart_count = 0
-                self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", 0, retain=True)
             
                 
         except Exception as e:
@@ -1165,10 +1171,7 @@ class PureJacuzziMQTTBridge:
                 self.update_availability(data_age)
                 if data_age > NO_DATA_TIMEOUT_S:
                     logger.error(f"No data from ProLink for {data_age:.0f}s - triggering restart")
-                    if self.restart_count is None:
-                        self.restart_count = 0
-                    self.restart_count += 1
-                    self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", self.restart_count, retain=True)
+                    self._count_restart()
                     self.running = False
                     return True
                 
@@ -1183,10 +1186,13 @@ class PureJacuzziMQTTBridge:
                         seconds_since = int(now - self.last_message_time)
                         self.mqtt.publish(f"{MQTT_BASE_TOPIC}/last_seen", seconds_since, retain=True)
                     
-                    # Publish restart_count (initialize to 0 if not loaded yet)
-                    if self.restart_count is None:
-                        self.restart_count = 0
-                    self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", self.restart_count, retain=True)
+                    # Publish restart_count, but not before the saved value had time to
+                    # arrive: publishing 0 first would overwrite it on the broker
+                    if not self.restart_count_loaded and now - started >= 10:
+                        self.restart_count = self.restart_count or 0
+                        self.restart_count_loaded = True
+                    if self.restart_count_loaded:
+                        self.mqtt.publish(f"{MQTT_BASE_TOPIC}/restart_count", self.restart_count, retain=True)
                     
                     last_periodic_publish = now
                 
