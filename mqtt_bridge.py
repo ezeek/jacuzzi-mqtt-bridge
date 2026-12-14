@@ -39,6 +39,8 @@ READFAIL_WINDOW_S = int(os.getenv('READFAIL_WINDOW_S', '4'))
 # Stale data handling, both measured from the last message actually received
 # from the tub (spa.lastupd is not usable: pyjacuzzi bumps it on every poll).
 OFFLINE_AFTER_S = int(os.getenv('OFFLINE_AFTER_S', '60'))        # mark entities unavailable
+HOLD_COMMAND_S = int(os.getenv('HOLD_COMMAND_S', '60'))          # keep a command this long while the tub is away
+STATUS_FRESH_S = 3  # the tub sends its status several times a second while connected
 NO_DATA_TIMEOUT_S = int(os.getenv('NO_DATA_TIMEOUT_S', '180'))   # exit so Docker restarts us
 AVAILABILITY_TOPIC = f"{MQTT_BASE_TOPIC}/availability"
 
@@ -179,6 +181,8 @@ class PureJacuzziMQTTBridge:
         self.command_lock = asyncio.Lock()  # One tub command at a time
         self.pending = {}  # topic -> (commanded value, time to trust the tub again)
         self.last_message_time = 0  # Track last time we received a message
+        self.last_status_time = 0  # Same, for status messages only
+        self.newest_command = {}  # command -> number of the newest one received
         self.available = None  # Last availability published (None = not yet)
         
         # Optional tap servers
@@ -427,9 +431,54 @@ class PureJacuzziMQTTBridge:
     
 
     async def send_command(self, command, payload):
-        """Run one command at a time, so each starts from the result of the last"""
-        async with self.command_lock:
+        """Run one command at a time, so each starts from the result of the last.
+
+        The ProLink module restarts about every 15 minutes and is gone for 15 to 25
+        seconds. A command sent in that gap is held until the tub is back.
+        """
+        # Not a tub command, so there is nothing to wait for
+        if command == "restart_count_reset":
             await self._send_command(command, payload)
+            return
+
+        deadline = time.time() + HOLD_COMMAND_S
+        number = self.newest_command[command] = self.newest_command.get(command, 0) + 1
+        async with self.command_lock:
+            while await self._tub_ready(command, number, deadline):
+                sent_at = time.time()
+                await self._send_command(command, payload)
+                # Filter boost has no state to compare, so a repeat could undo it
+                if command == "filter_boost" or await self._status_since(sent_at):
+                    return
+                # Repeating is safe for the rest: they set a value, or first compare
+                # it with the new status that _tub_ready waits for
+                logger.warning(f"Tub went away while sending {command}, trying again when it is back")
+
+    async def _tub_ready(self, command, number, deadline):
+        """Wait until the tub is sending its status. False means drop the command."""
+        held = False
+        while True:
+            if held and number != self.newest_command[command]:
+                logger.info(f"Dropping held {command}: a newer one replaced it")
+                return False
+            if time.time() > deadline:
+                logger.warning(f"Dropping {command}: the tub was away for too long")
+                return False
+            if (self.spa and self.spa.connected
+                    and time.time() - self.last_status_time <= STATUS_FRESH_S):
+                return True
+            if not held:
+                logger.warning(f"Tub is away, holding {command} for up to {HOLD_COMMAND_S}s")
+                held = True
+            await asyncio.sleep(0.1)
+
+    async def _status_since(self, since):
+        """True once a status message arrives after `since`, False if none does"""
+        while time.time() - since <= STATUS_FRESH_S:
+            if self.last_status_time > since:
+                return True
+            await asyncio.sleep(0.05)
+        return False
     
     async def _send_command(self, command, payload):
         """Send command to spa - using pyjacuzzi's methods"""
@@ -1320,6 +1369,8 @@ class PureJacuzziMQTTBridge:
                 if data and len(data) > 4:
                     hex_str = data.hex()
                     msg_type_byte = data[4]
+                    if msg_type_byte in (0x16, 0xC4):
+                        self.last_status_time = time.time()
                     
                     # Decode message type
                     msg_types = {
