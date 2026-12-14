@@ -184,6 +184,7 @@ class PureJacuzziMQTTBridge:
         self.last_status_time = 0  # Same, for status messages only
         self.newest_command = {}  # command -> number of the newest one received
         self.available = None  # Last availability published (None = not yet)
+        self.reconnecting = None  # Last reconnecting state published (None = not yet)
         
         # Optional tap servers
         self.tap_all = TapServer(TAP_PORT_8889, "tap8889 RX+TX") if ENABLE_TAP_8889 else None
@@ -387,6 +388,7 @@ class PureJacuzziMQTTBridge:
             
             self.send_discovery()
             self.available = None  # Republish: the broker may have sent our will
+            self.reconnecting = None
         else:
             logger.error(f"MQTT connection failed: {code}")
     
@@ -454,6 +456,11 @@ class PureJacuzziMQTTBridge:
                 # it with the new status that _tub_ready waits for
                 logger.warning(f"Tub went away while sending {command}, trying again when it is back")
 
+    def _status_is_fresh(self):
+        """True while the tub is connected and sending its status"""
+        return bool(self.spa and self.spa.connected
+                    and time.time() - self.last_status_time <= STATUS_FRESH_S)
+
     async def _tub_ready(self, command, number, deadline):
         """Wait until the tub is sending its status. False means drop the command."""
         held = False
@@ -464,8 +471,7 @@ class PureJacuzziMQTTBridge:
             if time.time() > deadline:
                 logger.warning(f"Dropping {command}: the tub was away for too long")
                 return False
-            if (self.spa and self.spa.connected
-                    and time.time() - self.last_status_time <= STATUS_FRESH_S):
+            if self._status_is_fresh():
                 return True
             if not held:
                 logger.warning(f"Tub is away, holding {command} for up to {HOLD_COMMAND_S}s")
@@ -997,6 +1003,21 @@ class PureJacuzziMQTTBridge:
             retain=True
         )
         
+        # Reconnecting (on during the ProLink module's regular restarts)
+        self.mqtt.publish(
+            f"{base}/binary_sensor/jacuzzi_reconnecting/config",
+            json.dumps({
+                "name": "Jacuzzi Reconnecting",
+                "state_topic": f"{MQTT_BASE_TOPIC}/reconnecting",
+                "unique_id": "jacuzzi_reconnecting",
+                "icon": "mdi:wifi-sync",
+                "entity_category": "diagnostic",
+                "device": device,
+                **avail
+            }),
+            retain=True
+        )
+        
         # Last seen (seconds since last message received)
         self.mqtt.publish(
             f"{base}/sensor/jacuzzi_last_seen/config",
@@ -1229,6 +1250,13 @@ class PureJacuzziMQTTBridge:
             self.mqtt.publish(AVAILABILITY_TOPIC, "online" if online else "offline", retain=True)
             logger.warning(f"Tub data {'online' if online else 'offline'}")
 
+    def update_reconnecting(self):
+        """Publish ON while the tub is silent, which is when commands are held"""
+        reconnecting = not self._status_is_fresh()
+        if reconnecting != self.reconnecting:
+            self.reconnecting = reconnecting
+            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/reconnecting", "ON" if reconnecting else "OFF", retain=True)
+
     def publish_offline(self):
         """Mark the tub unavailable before a clean exit.
 
@@ -1286,6 +1314,7 @@ class PureJacuzziMQTTBridge:
                 # Watchdog: catches every way the tub data can stop, including a
                 # crashed listener or a connection that stays open but silent
                 data_age = time.time() - (self.last_message_time or started)
+                self.update_reconnecting()
                 self.update_availability(data_age)
                 if data_age > NO_DATA_TIMEOUT_S:
                     logger.error(f"No data from ProLink for {data_age:.0f}s - triggering restart")
