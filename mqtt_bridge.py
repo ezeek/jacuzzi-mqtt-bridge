@@ -13,7 +13,7 @@ import socket
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
@@ -41,6 +41,8 @@ READFAIL_WINDOW_S = int(os.getenv('READFAIL_WINDOW_S', '4'))
 OFFLINE_AFTER_S = int(os.getenv('OFFLINE_AFTER_S', '60'))        # mark entities unavailable
 HOLD_COMMAND_S = int(os.getenv('HOLD_COMMAND_S', '60'))          # keep a command this long while the tub is away
 STATUS_FRESH_S = 3  # the tub sends its status several times a second while connected
+# The ProLink module restarts on a fixed schedule, WiFi or cloud make no difference
+MODULE_RESTART_PERIOD_S = float(os.getenv('MODULE_RESTART_PERIOD_S', '908.87'))
 NO_DATA_TIMEOUT_S = int(os.getenv('NO_DATA_TIMEOUT_S', '180'))   # exit so Docker restarts us
 AVAILABILITY_TOPIC = f"{MQTT_BASE_TOPIC}/availability"
 
@@ -159,6 +161,51 @@ class ReadFailHandler(logging.Handler):
             self.bridge.on_read_fail()
 
 
+class RestartSchedule:
+    """Works out when the ProLink module will restart next.
+
+    Two dropouts a whole number of periods apart are taken as restarts, so a WiFi
+    problem at a random moment does not move the schedule.
+    """
+    TOLERANCE_S = 8
+    MAX_CYCLES = 8  # further apart than this, the rounding error gets too large
+    MAX_MISSES = 2  # the module lost power or the schedule was wrong
+
+    def __init__(self, period_s):
+        self.period_s = period_s
+        self.drops = []  # recent dropout times
+        self.next_at = None  # None = not known
+        self.misses = 0
+
+    def add_drop(self, at):
+        """The tub went silent at this time"""
+        for earlier in self.drops + ([self.next_at - self.period_s] if self.next_at else []):
+            cycles = round((at - earlier) / self.period_s)
+            if (1 <= cycles <= self.MAX_CYCLES
+                    and abs(at - earlier - cycles * self.period_s) <= self.TOLERANCE_S):
+                self.next_at = at + self.period_s
+                self.misses = 0
+                break
+        self.drops = (self.drops + [at])[-10:]
+
+    def update(self, now, tub_is_back):
+        """Move on to the next restart if the expected one did not happen"""
+        while self.next_at and now > self.next_at + self.TOLERANCE_S + STATUS_FRESH_S:
+            self.next_at += self.period_s
+            if tub_is_back:
+                self.misses += 1
+            if self.misses > self.MAX_MISSES:
+                self.next_at = None
+                self.misses = 0
+
+    def restore(self, next_at, now):
+        """Continue from the time saved before the bridge was restarted"""
+        if self.next_at is None and abs(now - next_at) < 12 * 3600:
+            while next_at < now:
+                next_at += self.period_s
+            self.next_at = next_at
+
+
 class PureJacuzziMQTTBridge:
     """
     Pure pyjacuzzi bridge - uses spa object EXACTLY like terminal UI:
@@ -185,6 +232,10 @@ class PureJacuzziMQTTBridge:
         self.newest_command = {}  # command -> number of the newest one received
         self.available = None  # Last availability published (None = not yet)
         self.reconnecting = None  # Last reconnecting state published (None = not yet)
+        self.schedule = RestartSchedule(MODULE_RESTART_PERIOD_S)
+        self.schedule_loaded = False  # Track if we've looked for the saved restart time
+        self.last_drop_time = None  # Dropout already given to the schedule
+        self.next_restart = None  # Last restart time published (None = not yet)
         
         # Optional tap servers
         self.tap_all = TapServer(TAP_PORT_8889, "tap8889 RX+TX") if ENABLE_TAP_8889 else None
@@ -386,7 +437,11 @@ class PureJacuzziMQTTBridge:
             client.subscribe(f"{MQTT_BASE_TOPIC}/restart_count")
             logger.info(f"Subscribed to {MQTT_BASE_TOPIC}/restart_count to load persisted value")
             
+            if not self.schedule_loaded:
+                client.subscribe(f"{MQTT_BASE_TOPIC}/next_restart")
+            
             self.send_discovery()
+            self.next_restart = None
             self.available = None  # Republish: the broker may have sent our will
             self.reconnecting = None
         else:
@@ -410,6 +465,14 @@ class PureJacuzziMQTTBridge:
                     self.restart_count = 0
                     self.restart_count_loaded = True
                     logger.warning(f"Failed to parse restart_count, initializing to 0")
+                return
+            
+            # Same for the next restart time of the ProLink module
+            if topic == f"{MQTT_BASE_TOPIC}/next_restart":
+                if not self.schedule_loaded:
+                    self.schedule_loaded = True
+                    if payload != "None":
+                        self.schedule.restore(datetime.fromisoformat(payload).timestamp(), time.time())
                 return
             
             # Extract command from topic
@@ -1018,6 +1081,22 @@ class PureJacuzziMQTTBridge:
             retain=True
         )
         
+        # When the ProLink module is expected to restart
+        self.mqtt.publish(
+            f"{base}/sensor/jacuzzi_next_restart/config",
+            json.dumps({
+                "name": "Jacuzzi Next Restart",
+                "state_topic": f"{MQTT_BASE_TOPIC}/next_restart",
+                "device_class": "timestamp",
+                "unique_id": "jacuzzi_next_restart",
+                "icon": "mdi:timer-refresh-outline",
+                "entity_category": "diagnostic",
+                "device": device,
+                **avail
+            }),
+            retain=True
+        )
+        
         # Last seen (seconds since last message received)
         self.mqtt.publish(
             f"{base}/sensor/jacuzzi_last_seen/config",
@@ -1257,6 +1336,25 @@ class PureJacuzziMQTTBridge:
             self.reconnecting = reconnecting
             self.mqtt.publish(f"{MQTT_BASE_TOPIC}/reconnecting", "ON" if reconnecting else "OFF", retain=True)
 
+    def update_next_restart(self, started):
+        """Publish when the ProLink module is expected to restart"""
+        now = time.time()
+        fresh = self._status_is_fresh()
+        if not fresh and self.last_status_time and self.last_drop_time != self.last_status_time:
+            self.last_drop_time = self.last_status_time
+            self.schedule.add_drop(self.last_status_time)
+        self.schedule.update(now, fresh)
+        
+        # Give the saved time a moment to arrive, or we would overwrite it
+        if not self.schedule_loaded and now - started < 10:
+            return
+        self.schedule_loaded = True
+        at = self.schedule.next_at
+        value = datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds") if at else "None"
+        if value != self.next_restart:
+            self.next_restart = value
+            self.mqtt.publish(f"{MQTT_BASE_TOPIC}/next_restart", value, retain=True)
+
     def publish_offline(self):
         """Mark the tub unavailable before a clean exit.
 
@@ -1315,6 +1413,7 @@ class PureJacuzziMQTTBridge:
                 # crashed listener or a connection that stays open but silent
                 data_age = time.time() - (self.last_message_time or started)
                 self.update_reconnecting()
+                self.update_next_restart(started)
                 self.update_availability(data_age)
                 if data_age > NO_DATA_TIMEOUT_S:
                     logger.error(f"No data from ProLink for {data_age:.0f}s - triggering restart")
