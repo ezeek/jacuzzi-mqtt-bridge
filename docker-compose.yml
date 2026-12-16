@@ -42,8 +42,12 @@ services:
       ENABLE_JSON_8891: "1"
 
     healthcheck:
-      test: ["CMD-SHELL", "pgrep -f mqtt_bridge.py || exit 1"]
+      # Healthy while the bridge has had tub data in the last 90 s. The module's
+      # 15-minute restarts last ~15 s and do not trip it; longer outages do.
+      # (pgrep is not in python:3.11-slim, so the old check always failed.)
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time() - os.path.getmtime('/tmp/bridge_healthy') > 90)"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 60s
 
