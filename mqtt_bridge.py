@@ -47,6 +47,9 @@ NO_DATA_TIMEOUT_S = int(os.getenv('NO_DATA_TIMEOUT_S', '180'))   # exit so Docke
 # Highest target temperature offered and sent. 104 is the normal top; J-300 panels
 # unlock 105-106 (hold + and Jets 1), and the tub reports those targets once unlocked.
 MAX_TEMP_F = int(os.getenv('MAX_TEMP_F', '106'))
+# Touched while tub data is fresh; the Docker health check reads its age
+HEALTH_FILE = os.getenv('HEALTH_FILE', '/tmp/bridge_healthy')
+HEALTH_TOUCH_S = 10
 AVAILABILITY_TOPIC = f"{MQTT_BASE_TOPIC}/availability"
 
 # Optional debug/tap ports (plain text + JSON)
@@ -235,6 +238,7 @@ class PureJacuzziMQTTBridge:
         self.newest_command = {}  # command -> number of the newest one received
         self.available = None  # Last availability published (None = not yet)
         self.reconnecting = None  # Last reconnecting state published (None = not yet)
+        self.health_touched = 0  # When HEALTH_FILE was last written
         self.schedule = RestartSchedule(MODULE_RESTART_PERIOD_S)
         self.schedule_loaded = False  # Track if we've looked for the saved restart time
         self.last_drop_time = None  # Dropout already given to the schedule
@@ -1327,6 +1331,13 @@ class PureJacuzziMQTTBridge:
     def update_availability(self, data_age):
         """Publish online/offline when it changes, based on age of the last tub message"""
         online = self.last_message_time > 0 and data_age <= OFFLINE_AFTER_S
+        if online and time.time() - self.health_touched >= HEALTH_TOUCH_S:
+            self.health_touched = time.time()
+            try:
+                with open(HEALTH_FILE, 'w') as f:
+                    f.write(str(int(self.health_touched)))
+            except OSError as e:
+                logger.warning(f"Could not write health file {HEALTH_FILE}: {e}")
         if online != self.available:
             self.available = online
             self.mqtt.publish(AVAILABILITY_TOPIC, "online" if online else "offline", retain=True)
