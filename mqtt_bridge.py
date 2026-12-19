@@ -44,6 +44,9 @@ STATUS_FRESH_S = 3  # the tub sends its status several times a second while conn
 # The ProLink module restarts on a fixed schedule, WiFi or cloud make no difference
 MODULE_RESTART_PERIOD_S = float(os.getenv('MODULE_RESTART_PERIOD_S', '908.87'))
 NO_DATA_TIMEOUT_S = int(os.getenv('NO_DATA_TIMEOUT_S', '180'))   # exit so Docker restarts us
+# Highest target temperature offered and sent. 104 is the normal top; J-300 panels
+# unlock 105-106 (hold + and Jets 1), and the tub reports those targets once unlocked.
+MAX_TEMP_F = int(os.getenv('MAX_TEMP_F', '106'))
 AVAILABILITY_TOPIC = f"{MQTT_BASE_TOPIC}/availability"
 
 # Optional debug/tap ports (plain text + JSON)
@@ -726,7 +729,7 @@ class PureJacuzziMQTTBridge:
                 "state_topic": f"{MQTT_BASE_TOPIC}/target_temperature",
                 "command_topic": f"{MQTT_BASE_TOPIC}/target_temperature/set",
                 "min": 50,
-                "max": 104,
+                "max": MAX_TEMP_F,
                 "unit_of_measurement": "°F",
                 "unique_id": "jacuzzi_target",
                 "device": device,
@@ -750,7 +753,7 @@ class PureJacuzziMQTTBridge:
                 "temperature_state_topic": f"{MQTT_BASE_TOPIC}/target_temperature",
                 "temp_step": 1,
                 "min_temp": 50,
-                "max_temp": 104,
+                "max_temp": MAX_TEMP_F,
                 "temperature_unit": "F",
                 "device": device,
                 **avail
@@ -1475,6 +1478,9 @@ class PureJacuzziMQTTBridge:
             # Create spa object - EXACTLY like terminal UI line 973
             logger.info(f"Creating spa object: {JACUZZI_IP}:{JACUZZI_PORT}")
             self.spa = jacuzzi.JacuzziSpaWifi(JACUZZI_IP, JACUZZI_PORT)
+            # pyjacuzzi refuses targets above its built-in 104 before sending them
+            for rng in (0, 1):
+                self.spa.tmax[rng] = [MAX_TEMP_F, self.spa.to_celsius(MAX_TEMP_F)]
             
             # Attach custom log handler to track read failures
             if READFAIL_RESTART_ENABLE:
